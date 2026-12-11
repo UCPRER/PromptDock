@@ -1,7 +1,7 @@
 [package]
 name = "prompt-dock"
-version = "0.1.6"
-description = "A local prompt library and quick-send panel for Windows"
+version = "0.1.7"
+description = "A local prompt library and quick-send panel for Windows and macOS"
 authors = ["PromptDock"]
 edition = "2021"
 rust-version = "1.90"

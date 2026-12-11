@@ -64,8 +64,9 @@ pub fn save(path: &Path, input: ConfigInput) -> Result<PublicConfig, String> {
     {
         return Err("修改 WebDAV 地址或用户名后，请重新输入密码。".into());
     }
+    let replaced_secret = input.password.is_some();
     let sealed_password = match input.password {
-        None => old.sealed_password,
+        None => old.sealed_password.clone(),
         Some(value) if value.is_empty() => vec![],
         Some(value) => seal(value.as_bytes())?,
     };
@@ -74,10 +75,18 @@ pub fn save(path: &Path, input: ConfigInput) -> Result<PublicConfig, String> {
         username: input.username,
         sealed_password,
     };
-    data::write_file(
+    if let Err(error) = data::write_file(
         path,
         &serde_json::to_vec_pretty(&config).map_err(|e| e.to_string())?,
-    )?;
+    ) {
+        if replaced_secret {
+            cleanup_sealed(&config.sealed_password);
+        }
+        return Err(error);
+    }
+    if replaced_secret {
+        cleanup_sealed(&old.sealed_password);
+    }
     Ok(config.public())
 }
 pub fn validate_url(value: &str) -> Result<Url, String> {
@@ -299,13 +308,238 @@ fn seal(bytes: &[u8]) -> Result<Vec<u8>, String> {
 fn unseal(bytes: &[u8]) -> Result<Vec<u8>, String> {
     protect(bytes, true)
 }
-#[cfg(not(windows))]
-fn seal(_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    Err("密码加密目前只支持 Windows。".into())
+#[cfg(not(target_os = "macos"))]
+fn cleanup_sealed(_bytes: &[u8]) {}
+
+#[cfg(target_os = "macos")]
+mod mac_keychain {
+    use crate::data;
+    use std::{
+        ffi::c_void,
+        ptr, slice,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    const KEYCHAIN_SERVICE: &str = "local.promptdock.desktop.webdav";
+    const CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFBooleanTrue: *const c_void;
+        static kCFTypeDictionaryKeyCallBacks: c_void;
+        static kCFTypeDictionaryValueCallBacks: c_void;
+        fn CFStringCreateWithBytes(
+            alloc: *const c_void,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: u8,
+        ) -> *const c_void;
+        fn CFDataCreate(alloc: *const c_void, bytes: *const u8, length: isize) -> *const c_void;
+        fn CFDataGetLength(data: *const c_void) -> isize;
+        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
+        fn CFDictionaryCreate(
+            alloc: *const c_void,
+            keys: *const *const c_void,
+            values: *const *const c_void,
+            num_values: isize,
+            key_callbacks: *const c_void,
+            value_callbacks: *const c_void,
+        ) -> *const c_void;
+        fn CFRelease(cf: *const c_void);
+    }
+
+    #[link(name = "Security", kind = "framework")]
+    unsafe extern "C" {
+        static kSecClass: *const c_void;
+        static kSecClassGenericPassword: *const c_void;
+        static kSecAttrService: *const c_void;
+        static kSecAttrAccount: *const c_void;
+        static kSecValueData: *const c_void;
+        static kSecReturnData: *const c_void;
+        static kSecMatchLimit: *const c_void;
+        static kSecMatchLimitOne: *const c_void;
+        fn SecItemAdd(attributes: *const c_void, result: *mut *const c_void) -> i32;
+        fn SecItemCopyMatching(query: *const c_void, result: *mut *const c_void) -> i32;
+        fn SecItemDelete(query: *const c_void) -> i32;
+    }
+
+    struct CfRef(*const c_void);
+    impl CfRef {
+        fn new(ptr: *const c_void) -> Result<Self, String> {
+            if ptr.is_null() {
+                return Err("无法创建 macOS 钥匙串对象。".into());
+            }
+            Ok(Self(ptr))
+        }
+    }
+    impl Drop for CfRef {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CFRelease(self.0) };
+            }
+        }
+    }
+
+    fn cf_string(value: &str) -> Result<CfRef, String> {
+        CfRef::new(unsafe {
+            CFStringCreateWithBytes(
+                ptr::null(),
+                value.as_ptr(),
+                value.len() as isize,
+                CF_STRING_ENCODING_UTF8,
+                0,
+            )
+        })
+    }
+
+    fn cf_data(bytes: &[u8]) -> Result<CfRef, String> {
+        let ptr = if bytes.is_empty() {
+            ptr::null()
+        } else {
+            bytes.as_ptr()
+        };
+        CfRef::new(unsafe { CFDataCreate(ptr::null(), ptr, bytes.len() as isize) })
+    }
+
+    fn cf_dict(pairs: &[(*const c_void, *const c_void)]) -> Result<CfRef, String> {
+        let keys: Vec<_> = pairs.iter().map(|(k, _)| *k).collect();
+        let values: Vec<_> = pairs.iter().map(|(_, v)| *v).collect();
+        CfRef::new(unsafe {
+            CFDictionaryCreate(
+                ptr::null(),
+                keys.as_ptr(),
+                values.as_ptr(),
+                pairs.len() as isize,
+                ptr::addr_of!(kCFTypeDictionaryKeyCallBacks),
+                ptr::addr_of!(kCFTypeDictionaryValueCallBacks),
+            )
+        })
+    }
+
+    pub fn seal(bytes: &[u8]) -> Result<Vec<u8>, String> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let account = format!(
+            "promptdock-{}-{}-{}",
+            std::process::id(),
+            data::now(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let service_cf = cf_string(KEYCHAIN_SERVICE)?;
+        let account_cf = cf_string(&account)?;
+        let data_cf = cf_data(bytes)?;
+        let delete_query = unsafe {
+            cf_dict(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, service_cf.0),
+                (kSecAttrAccount, account_cf.0),
+            ])?
+        };
+        unsafe {
+            let _ = SecItemDelete(delete_query.0);
+        }
+        let add_query = unsafe {
+            cf_dict(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, service_cf.0),
+                (kSecAttrAccount, account_cf.0),
+                (kSecValueData, data_cf.0),
+            ])?
+        };
+        let status = unsafe { SecItemAdd(add_query.0, ptr::null_mut()) };
+        if status != 0 {
+            return Err(format!(
+                "无法将 WebDAV 密码保存到 macOS 钥匙串（状态码 {status}），请检查钥匙串权限后重试。"
+            ));
+        }
+        Ok(account.into_bytes())
+    }
+
+    pub fn unseal(token: &[u8]) -> Result<Vec<u8>, String> {
+        let account = std::str::from_utf8(token)
+            .map_err(|_| "WebDAV 钥匙串凭据标识无效，请重新输入密码。".to_string())?;
+        if account.is_empty() {
+            return Ok(Vec::new());
+        }
+        let service_cf = cf_string(KEYCHAIN_SERVICE)?;
+        let account_cf = cf_string(account)?;
+        let query = unsafe {
+            cf_dict(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, service_cf.0),
+                (kSecAttrAccount, account_cf.0),
+                (kSecReturnData, kCFBooleanTrue),
+                (kSecMatchLimit, kSecMatchLimitOne),
+            ])?
+        };
+        let mut result: *const c_void = ptr::null();
+        let status = unsafe { SecItemCopyMatching(query.0, &mut result) };
+        if status != 0 || result.is_null() {
+            return Err("无法从 macOS 钥匙串读取 WebDAV 密码，请重新输入并保存。".into());
+        }
+        let data_ref = CfRef(result);
+        let len = unsafe { CFDataGetLength(data_ref.0) };
+        if len <= 0 {
+            return Ok(Vec::new());
+        }
+        let ptr = unsafe { CFDataGetBytePtr(data_ref.0) };
+        if ptr.is_null() {
+            return Err("无法读取 macOS 钥匙串密码内容，请重新保存。".into());
+        }
+        Ok(unsafe { slice::from_raw_parts(ptr, len as usize) }.to_vec())
+    }
+
+    pub fn cleanup(token: &[u8]) {
+        if token.is_empty() {
+            return;
+        }
+        let Ok(account) = std::str::from_utf8(token) else {
+            return;
+        };
+        if account.is_empty() {
+            return;
+        }
+        let Ok(service_cf) = cf_string(KEYCHAIN_SERVICE) else {
+            return;
+        };
+        let Ok(account_cf) = cf_string(account) else {
+            return;
+        };
+        let Ok(query) = (unsafe {
+            cf_dict(&[
+                (kSecClass, kSecClassGenericPassword),
+                (kSecAttrService, service_cf.0),
+                (kSecAttrAccount, account_cf.0),
+            ])
+        }) else {
+            return;
+        };
+        unsafe {
+            let _ = SecItemDelete(query.0);
+        }
+    }
 }
-#[cfg(not(windows))]
+
+#[cfg(target_os = "macos")]
+fn seal(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    mac_keychain::seal(bytes)
+}
+#[cfg(target_os = "macos")]
+fn unseal(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    mac_keychain::unseal(bytes)
+}
+#[cfg(target_os = "macos")]
+fn cleanup_sealed(bytes: &[u8]) {
+    mac_keychain::cleanup(bytes);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn seal(_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    Err("密码加密目前仅支持 Windows 和 macOS。".into())
+}
+#[cfg(not(any(windows, target_os = "macos")))]
 fn unseal(_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    Err("密码解密目前只支持 Windows。".into())
+    Err("密码解密目前仅支持 Windows 和 macOS。".into())
 }
 
 #[cfg(test)]

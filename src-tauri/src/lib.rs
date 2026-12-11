@@ -1,4 +1,4 @@
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 mod clipboard;
 mod data;
 mod input;
@@ -143,16 +143,18 @@ fn show_dock_inner(app: &AppHandle) -> Result<(), String> {
         window.unminimize().map_err(|e| e.to_string())?;
         return Ok(());
     }
-    WebviewWindowBuilder::new(app, "dock", WebviewUrl::App("index.html?view=dock".into()))
-        .title("PromptDock · 快捷面板")
-        .inner_size(382., 650.)
-        .min_inner_size(340., 420.)
-        .decorations(false)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .focused(false)
-        .build()
-        .map_err(|e| e.to_string())?;
+    let builder =
+        WebviewWindowBuilder::new(app, "dock", WebviewUrl::App("index.html?view=dock".into()))
+            .title("PromptDock · 快捷面板")
+            .inner_size(382., 650.)
+            .min_inner_size(340., 420.)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .focused(false);
+    #[cfg(target_os = "macos")]
+    let builder = builder.visible_on_all_workspaces(true);
+    builder.build().map_err(|e| e.to_string())?;
     Ok(())
 }
 #[tauri::command]
@@ -554,6 +556,16 @@ pub fn run() {
             save_webdav_config,
             webdav_run
         ])
-        .run(tauri::generate_context!())
-        .expect("PromptDock failed to start");
+        .build(tauri::generate_context!())
+        .expect("PromptDock failed to start")
+        .run(|_app, _event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen {
+                has_visible_windows: false,
+                ..
+            } = _event
+            {
+                let _ = show_manager_inner(_app);
+            }
+        });
 }

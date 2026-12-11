@@ -27,13 +27,13 @@ onMounted(()=>{void perform(async()=>{saved.value=await bridge.getWebDavConfig()
       </section>
       <section class="sync-section" aria-labelledby="webdav-heading">
         <h3 id="webdav-heading"><Cloud :size="18" />WebDAV 同步</h3>
-        <p v-if="!bridge.native" class="notice-box">WebDAV 同步需使用 Windows 桌面版；浏览器预览可使用配置文件备份。</p>
+        <p v-if="!bridge.native" class="notice-box">WebDAV 同步需使用桌面版；浏览器预览可使用配置文件备份。</p>
         <form @submit.prevent="save">
           <label for="webdav-url">远端配置文件地址</label><input id="webdav-url" v-model="draft.url" type="url" required maxlength="4096" :disabled="!bridge.native||working||!ready" placeholder="https://example.com/dav/PromptDock.json">
           <small class="field-hint">填写完整文件地址；父目录需提前创建。建议使用 HTTPS。</small>
           <label for="webdav-user">用户名</label><input id="webdav-user" v-model="draft.username" maxlength="1024" autocomplete="off" :disabled="!bridge.native||working||!ready">
           <label for="webdav-password">密码 / 应用专用密码</label><input id="webdav-password" v-model="draft.password" type="password" maxlength="8192" autocomplete="new-password" :disabled="!bridge.native||working||!ready||clearPassword" :placeholder="saved.hasPassword?'已保存，留空保持原密码':'输入密码；匿名访问可留空'">
-          <small class="field-hint">密码使用 Windows 加密，仅当前 Windows 用户可解密。更换地址或用户名后需重新输入密码。</small>
+          <small class="field-hint">{{ bridge.isMac ? '密码保存在 macOS 钥匙串中，仅当前用户可读取。更换地址或用户名后需重新输入密码。' : '密码使用 Windows 加密，仅当前 Windows 用户可解密。更换地址或用户名后需重新输入密码。' }}</small>
           <label v-if="saved.hasPassword" class="checkbox-label sync-clear"><input v-model="clearPassword" type="checkbox" :disabled="working">清除已保存密码</label>
           <div class="sync-actions"><button class="button secondary" type="submit" :disabled="!bridge.native||!ready||working||props.disabled">保存连接设置</button><button class="button secondary" type="button" :disabled="!canConnect" @click="run('test')">测试连接</button></div>
         </form>

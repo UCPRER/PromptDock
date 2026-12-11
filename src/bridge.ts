@@ -4,6 +4,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { WebDavConfig, WebDavInput, SyncMode, SyncResult, Action, AppData, Mutation, NativeStatus, Target } from './types';
 import { applyMutation, migrateStoredData, normalizeImport, seedData } from './domain.mjs';
 export const native = isTauri();
+export const isMac = typeof navigator !== 'undefined' && /mac/i.test(navigator.platform || navigator.userAgent);
 const PREVIEW_KEY = 'promptdock-preview-v1';
 let channel: BroadcastChannel | undefined;
 const subscribers = new Set<(data:AppData) => void>();
@@ -27,7 +28,7 @@ export async function listTargets():Promise<Target[]> { return native ? invoke('
 export async function bindTarget(hwnd:string):Promise<Target> { return invoke('bind_target', { hwnd }); }
 export async function act(id:string, text:string, action:Action):Promise<{ message:string }> {
   if(native) return invoke('run_prompt', { id, text, action });
-  if(action !== 'copy') throw new Error('这是界面预览。向其他应用填入或发送，需要运行 Windows 桌面版。');
+  if(action !== 'copy') throw new Error('这是界面预览。向其他应用填入或发送，需要运行桌面版。');
   await navigator.clipboard.writeText(text); return {message:'已复制提示词'};
 }
 export async function showDock() { if(native) return invoke('show_dock'); window.open(`${location.pathname}?view=dock`, 'promptdock-dock', 'width=400,height=660'); }
@@ -40,5 +41,5 @@ export async function exportData() { if(native) return invoke<boolean>('export_d
 export async function importDataNative():Promise<AppData|null> { const raw=await invoke<string|null>('pick_import'); return raw == null ? null : normalizeImport(JSON.parse(raw)); }
 
 export async function getWebDavConfig():Promise<WebDavConfig> { return native ? invoke('get_webdav_config') : {url:'',username:'',hasPassword:false}; }
-export async function saveWebDavConfig(config:WebDavInput):Promise<WebDavConfig> { if(!native)throw new Error('WebDAV 同步需运行 Windows 桌面版。');return invoke('save_webdav_config',{config}); }
-export async function runWebDav(mode:SyncMode):Promise<SyncResult> { if(!native)throw new Error('WebDAV 同步需运行 Windows 桌面版。');return invoke('webdav_run',{mode}); }
+export async function saveWebDavConfig(config:WebDavInput):Promise<WebDavConfig> { if(!native)throw new Error('WebDAV 同步需运行桌面版。');return invoke('save_webdav_config',{config}); }
+export async function runWebDav(mode:SyncMode):Promise<SyncResult> { if(!native)throw new Error('WebDAV 同步需运行桌面版。');return invoke('webdav_run',{mode}); }

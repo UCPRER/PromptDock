@@ -1,7 +1,7 @@
 {
   "name": "prompt-dock",
   "private": true,
-  "version": "0.1.6",
+  "version": "0.1.7",
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
@@ -12,6 +12,8 @@
     "check": "vue-tsc --noEmit",
     "dev:desktop": "tauri dev",
     "build:desktop": "tauri build --no-bundle --features custom-protocol",
+    "build:windows": "tauri build --bundles nsis",
+    "build:macos": "tauri build --bundles dmg,app",
     "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml --lib --locked"
   },
   "dependencies": {
