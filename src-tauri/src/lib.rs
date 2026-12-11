@@ -3,6 +3,7 @@ mod clipboard;
 mod data;
 mod input;
 mod platform;
+mod webdav;
 use data::{Action, AppData, Mutation};
 use serde::Serialize;
 use std::{
@@ -29,6 +30,7 @@ struct AppState {
     busy: AtomicBool,
     shortcut_error: Mutex<Option<String>>,
     last_delivery: Mutex<Option<(u64, Instant)>>,
+    sync_gate: Mutex<()>,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -292,9 +294,12 @@ async fn export_data(app: AppHandle) -> Result<bool, String> {
         .map_err(lock_error)?
         .clone()?;
     let bytes = serde_json::to_vec_pretty(&data).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > webdav::LIMIT {
+        return Err("配置文件超过 10 MB，请先缩小提示词库后再导出。".into());
+    }
     let selected = rfd::AsyncFileDialog::new()
         .add_filter("PromptDock JSON", &["json"])
-        .set_file_name("PromptDock-backup.json")
+        .set_file_name("PromptDock-config.json")
         .save_file()
         .await;
     match selected {
@@ -322,11 +327,109 @@ async fn pick_import() -> Result<Option<String>, String> {
     }
     let raw =
         String::from_utf8(file.read().await).map_err(|_| "导入文件必须为 UTF-8 编码的 JSON。")?;
-    let mut data: AppData =
-        serde_json::from_str(&raw).map_err(|e| format!("导入文件格式不正确：{e}"))?;
-    data.normalize_categories()?;
-    data::validate(&data)?;
-    Ok(Some(raw))
+    let data = webdav::parse(raw.as_bytes())?;
+    Ok(Some(
+        serde_json::to_string(&data).map_err(|e| e.to_string())?,
+    ))
+}
+fn webdav_path(state: &AppState) -> PathBuf {
+    state.path.with_file_name("webdav.json")
+}
+#[tauri::command]
+fn get_webdav_config(state: State<AppState>) -> Result<webdav::PublicConfig, String> {
+    Ok(webdav::load(&webdav_path(&state))?.public())
+}
+#[tauri::command]
+fn save_webdav_config(
+    state: State<AppState>,
+    config: webdav::ConfigInput,
+) -> Result<webdav::PublicConfig, String> {
+    let _gate = state
+        .sync_gate
+        .try_lock()
+        .map_err(|_| "同步正在进行，请稍候保存设置。")?;
+    webdav::save(&webdav_path(&state), config)
+}
+#[derive(Serialize)]
+struct SyncResult {
+    message: String,
+    data: Option<AppData>,
+}
+#[tauri::command]
+async fn webdav_run(app: AppHandle, mode: String) -> Result<SyncResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _gate = state
+            .sync_gate
+            .try_lock()
+            .map_err(|_| "另一个同步任务正在进行，请稍候。")?;
+        if !["test", "sync", "upload", "download"].contains(&mode.as_str()) {
+            return Err("不支持的同步操作。".into());
+        }
+        let config = webdav::load(&webdav_path(&state))?;
+        let connection = webdav::Connection::new(&config)?;
+        let remote = connection.get()?;
+        if mode == "test" {
+            return Ok(SyncResult {
+                message: if remote.is_some() {
+                    "连接成功，远端配置可读取。"
+                } else {
+                    "连接成功，远端文件尚未创建。上传前请确认父目录已存在。"
+                }
+                .into(),
+                data: None,
+            });
+        }
+        if mode == "download" {
+            return Ok(SyncResult {
+                message: "已下载，请选择合并或替换。".into(),
+                data: Some(remote.ok_or("远端配置不存在，请先上传。")?.data),
+            });
+        }
+        // Network I/O must not hold the data mutex: another window may edit or load.
+        let snapshot = state
+            .data
+            .lock()
+            .map_err(lock_error)?
+            .as_ref()
+            .map_err(Clone::clone)?
+            .clone();
+        let mut candidate = snapshot.clone();
+        if mode == "sync" {
+            if let Some(remote) = &remote {
+                candidate.apply(Mutation::Import {
+                    data: remote.data.clone(),
+                    mode: "merge".into(),
+                })?;
+            }
+        }
+        connection.put(&candidate, remote.as_ref(), mode == "upload")?;
+        if mode == "sync" {
+            let mut guard = state.data.lock().map_err(lock_error)?;
+            if guard.as_ref().map_err(Clone::clone)? != &snapshot {
+                return Ok(SyncResult {
+                    message: "远端已更新；本机在同步期间有修改，未覆盖本机，请再次同步。".into(),
+                    data: None,
+                });
+            }
+            data::write_data(&state.path, &candidate)
+                .map_err(|e| format!("远端已更新，本地保存失败；请重试同步：{e}"))?;
+            *guard = Ok(candidate.clone());
+            drop(guard);
+            let _ = app.emit("data-changed", &candidate);
+        }
+        Ok(SyncResult {
+            message: if mode == "upload" {
+                "已上传并覆盖远端配置。"
+            } else {
+                "双向合并同步完成，保留了本机偏好设置。"
+            }
+            .into(),
+            data: None,
+        })
+    })
+    .await
+    .map_err(|e| format!("同步任务失败：{e}"))?
 }
 fn tray_icon() -> tauri::image::Image<'static> {
     let mut pixels = vec![0u8; 32 * 32 * 4];
@@ -391,6 +494,7 @@ pub fn run() {
                 busy: AtomicBool::new(false),
                 shortcut_error: Mutex::new(error),
                 last_delivery: Mutex::new(None),
+                sync_gate: Mutex::new(()),
             });
             use tauri::{
                 menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -445,7 +549,10 @@ pub fn run() {
             show_dock,
             run_prompt,
             export_data,
-            pick_import
+            pick_import,
+            get_webdav_config,
+            save_webdav_config,
+            webdav_run
         ])
         .run(tauri::generate_context!())
         .expect("PromptDock failed to start");

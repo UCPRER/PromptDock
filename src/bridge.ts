@@ -1,7 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import type { Action, AppData, Mutation, NativeStatus, Target } from './types';
+import type { WebDavConfig, WebDavInput, SyncMode, SyncResult, Action, AppData, Mutation, NativeStatus, Target } from './types';
 import { applyMutation, migrateStoredData, normalizeImport, seedData } from './domain.mjs';
 export const native = isTauri();
 const PREVIEW_KEY = 'promptdock-preview-v1';
@@ -36,5 +36,9 @@ export async function hideWindow() { if(native) await getCurrentWindow().hide();
 export async function minimize() { if(native) await getCurrentWindow().minimize(); }
 export async function toggleMaximize() { if(native) await getCurrentWindow().toggleMaximize(); }
 export async function startDrag() { if(native) await getCurrentWindow().startDragging(); }
-export async function exportData() { if(native) return invoke<boolean>('export_data'); const blob = new Blob([JSON.stringify(await loadData(),null,2)], {type:'application/json'}); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url;a.download=`PromptDock-${new Date().toISOString().slice(0,10)}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);return true; }
+export async function exportData() { if(native) return invoke<boolean>('export_data'); const blob = new Blob([JSON.stringify(await loadData(),null,2)], {type:'application/json'}); if(blob.size>10*1024*1024)throw new Error("配置文件超过 10 MB，请先缩小提示词库后再导出。"); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url;a.download=`PromptDock-config-${new Date().toISOString().slice(0,10)}.json`;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);return true; }
 export async function importDataNative():Promise<AppData|null> { const raw=await invoke<string|null>('pick_import'); return raw == null ? null : normalizeImport(JSON.parse(raw)); }
+
+export async function getWebDavConfig():Promise<WebDavConfig> { return native ? invoke('get_webdav_config') : {url:'',username:'',hasPassword:false}; }
+export async function saveWebDavConfig(config:WebDavInput):Promise<WebDavConfig> { if(!native)throw new Error('WebDAV 同步需运行 Windows 桌面版。');return invoke('save_webdav_config',{config}); }
+export async function runWebDav(mode:SyncMode):Promise<SyncResult> { if(!native)throw new Error('WebDAV 同步需运行 Windows 桌面版。');return invoke('webdav_run',{mode}); }

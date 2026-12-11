@@ -306,9 +306,12 @@ pub fn read_data(path: &Path) -> Result<AppData, String> {
 }
 pub fn write_data(path: &Path, data: &AppData) -> Result<(), String> {
     validate(data)?;
+    let bytes = serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?;
+    write_file(path, &bytes)
+}
+pub fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let parent = path.parent().ok_or("数据目录无效。")?;
     fs::create_dir_all(parent).map_err(|e| format!("无法创建数据目录：{e}"))?;
-    let bytes = serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?;
     let temp = path.with_extension("pending.json");
     {
         let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;

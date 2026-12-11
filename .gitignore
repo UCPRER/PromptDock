@@ -31,3 +31,8 @@ Desktop.ini
 /.idea/
 *.swp
 *~
+
+# Local WebDAV connection and encrypted credentials
+webdav.json
+webdav.backup.json
+webdav.pending.json
