@@ -29,18 +29,21 @@ jobs:
           - name: Windows x64
             os: windows-latest
             rust_target: x86_64-pc-windows-msvc
+            arch: x64
             bundles: nsis
             run_rust_tests: true
             artifact_name: PromptDock-windows-x64
           - name: macOS Apple Silicon (arm64)
             os: macos-latest
             rust_target: aarch64-apple-darwin
+            arch: arm64
             bundles: dmg
             run_rust_tests: true
             artifact_name: PromptDock-macos-arm64
           - name: macOS Intel (x64)
             os: macos-latest
             rust_target: x86_64-apple-darwin
+            arch: x64
             bundles: dmg
             run_rust_tests: false
             artifact_name: PromptDock-macos-x64
@@ -86,17 +89,21 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
           New-Item -ItemType Directory -Force -Path dist-artifacts | Out-Null
-          Copy-Item "src-tauri/target/${{ matrix.rust_target }}/release/bundle/nsis/*.exe" dist-artifacts/
-          Copy-Item "src-tauri/target/${{ matrix.rust_target }}/release/prompt-dock.exe" dist-artifacts/PromptDock-windows-x64-portable.exe
+          $setup = Get-ChildItem "src-tauri/target/${{ matrix.rust_target }}/release/bundle/nsis/*.exe" | Select-Object -First 1
+          Copy-Item $setup.FullName "dist-artifacts/PromptDock-$version-windows-${{ matrix.arch }}-setup.exe"
+          Copy-Item "src-tauri/target/${{ matrix.rust_target }}/release/prompt-dock.exe" "dist-artifacts/PromptDock-$version-windows-${{ matrix.arch }}-portable.exe"
           Get-ChildItem dist-artifacts/
 
       - name: Collect build artifacts (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          VERSION=$(node -p "require('./package.json').version")
           mkdir -p dist-artifacts
-          cp src-tauri/target/${{ matrix.rust_target }}/release/bundle/dmg/*.dmg dist-artifacts/
+          DMG=$(ls src-tauri/target/${{ matrix.rust_target }}/release/bundle/dmg/*.dmg | head -n 1)
+          cp "$DMG" "dist-artifacts/PromptDock-${VERSION}-macos-${{ matrix.arch }}.dmg"
           ls -lh dist-artifacts/
 
       - name: Upload build artifacts
